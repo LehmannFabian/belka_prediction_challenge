@@ -1,0 +1,25 @@
+[project]
+name = "code"
+description = "AI Competition - NeurIPS 2024 - Predict New Medicines with BELKA"
+version = "0.1.0"
+authors = [
+    {name = "Roman Zberg", email = "roman.zberg@stud.hslu.ch"},
+    {name = "Fabian Lehmann", email = "fabian.lehmann@stud.hslu.ch"},
+    {name = "Luca Gafner", email = "luca.gafner@stud.hslu.ch"}
+]
+
+[tool.black]
+include = '\.pyi?$'
+
+[tool.isort]
+profile = "black"
+skip_gitignore=true
+py_version=39
+default_section = "THIRDPARTY"
+known_thirdparty=["wandb"]
+
+[tool.pytest.ini_options]
+# Set true to see logger ouput in test command line window
+log_cli = false
+log_cli_level = "INFO"
+log_cli_format = "%(time)s :: %(name)s :: %(message)s"

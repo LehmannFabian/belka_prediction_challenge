@@ -1,0 +1,107 @@
+#!/usr/bin/env pipenv-shebang
+import os
+import pathlib
+import sys
+from venv import logger
+
+from pytorch_lightning.loggers import WandbLogger
+
+from src.wandb_settings import wandb_project_config
+
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+
+import wandb
+from lightning import LightningModule
+
+from src.models.meta_data import ModelApiType
+
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+
+import typer
+from typing_extensions import Annotated
+
+from src.datasets.general import DatasetType
+from src.datasets.preprocessing import model_dataset_preprocessing_dict
+from src.models.model_creation import model_creation_functions_dict
+from src.models.model_names import ModelName
+
+from src.utils.scripts import download_model_weights_from_wandb
+from rich.progress import Progress, SpinnerColumn, TextColumn
+import lightning as L
+
+def main(
+        model_name: Annotated[ModelName, typer.Option()] = None,
+        weights_path: Annotated[
+            pathlib.Path, typer.Option(
+                exists=True,
+                readable=True,
+                resolve_path=True
+            )
+        ] = None,
+        from_wandb: Annotated[bool, typer.Option()] = False,
+        debug: Annotated[bool, typer.Option()] = False,
+        push_results_to_wandb: Annotated[bool, typer.Option()] = False
+):
+    wandb_run=None
+    print('load the dataset: ', end='')
+    if from_wandb:
+        weights_path, model_name, wandb_run_url, wandb_run = download_model_weights_from_wandb()
+    elif ((weights_path is None) and (model_name is None)) and (from_wandb == False):
+        raise Exception(
+            "The weights must either be specified by the --weights_path option or downloaded from wandb using the --from_wandb flag")
+    elif (weights_path is not None) and (model_name is None):
+        raise Exception(
+            "When using the --weights-path option, you also have to specify the model name through --model_name")
+
+
+
+    with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            transient=True,
+    ) as progress:
+        progress.add_task(description="loading model...", total=None)
+
+        model, tokenizer, api_type, dataset_type = model_creation_functions_dict[model_name](weights_path)
+
+    if dataset_type == DatasetType.fingerprint:
+        validation_path = f"{project_root_path}/data/preprocessed/preprocessed_undersampled/morgan_fingerprint/validation.parquet"
+    elif dataset_type == DatasetType.character_smiles:
+        validation_path = f"{project_root_path}/data/preprocessed/preprocessed_undersampled/validation.parquet"
+    else:
+        raise Exception("Specified dataset is not supported")
+
+    print('preprocess dataset...')
+    preprocessed_validation = model_dataset_preprocessing_dict[model_name](validation_path, tokenizer, debug, True)
+
+    if debug:
+        os.environ["WANDB_MODE"] = "offline"
+
+    if api_type == ModelApiType.torch:
+        if push_results_to_wandb:
+            wandb.init(
+                **wandb_project_config,
+                id=wandb_run.id,
+                resume='must'
+            )
+
+        model: LightningModule = model
+        model.set_validation_set(preprocessed_validation)
+        trainer = L.Trainer()
+        trainer.validate(
+            model=model
+        )
+
+        if push_results_to_wandb:
+            model.log_best_epoch_validation_accuracy_model_to_wandb()
+
+    else:
+        raise Exception('Model Api type is not supported yet for validation')
+
+
+if __name__ == '__main__':
+    typer.run(main)

@@ -1,0 +1,335 @@
+#!/usr/bin/env pipenv-shebang
+import pathlib
+import sys
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+import os
+import sys
+from cProfile import label
+
+import dask
+import matplotlib.pyplot as plt
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+import pathlib
+from itertools import islice
+from tqdm import tqdm
+import dask.dataframe as dd
+
+from rdkit import Chem
+from rdkit.Chem import AllChem
+from rdkit.Chem import rdMolDescriptors
+import numpy as np
+from dask.diagnostics import ProgressBar
+from sklearn.ensemble import RandomForestClassifier
+from dask.diagnostics import ProgressBar
+import numpy as np
+import random
+import wandb
+import typer
+from typing_extensions import Annotated
+from typing import Literal
+from enum import Enum
+from pathlib import Path
+import gc
+from dask.distributed import Client, LocalCluster, progress, SSHCluster
+import logging
+import shutil
+from sklearn.model_selection import train_test_split
+
+from src.datasets.general import ProteinName
+from tqdm.auto import tqdm
+
+dask.config.set({'distributed.nanny.environ.MALLOC_TRIM_THRESHOLD_': 0})
+
+tqdm.pandas()
+
+logging.getLogger("root").setLevel(logging.INFO)
+logging.getLogger("distributed").setLevel(logging.INFO)
+logging.getLogger("distributed.client").setLevel(logging.INFO)
+logging.getLogger("distributed.scheduler").setLevel(logging.INFO)
+logging.getLogger("distributed.worker").setLevel(logging.INFO)
+logging.getLogger("distributed.core").setLevel(logging.INFO)
+logging.getLogger("distributed.nanny").setLevel(logging.INFO)
+
+
+
+class BackboneModelType(Enum):
+    RandomForestClassifier = "RandomForestClassifier"
+
+
+def smiles_to_fingerprint(smiles, radius=2, n_bits=2048):
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is not None:
+        generator = AllChem.GetMorganGenerator(radius=radius, fpSize=n_bits)
+        # fingerprint = generator.GetFingerprint(mol)
+        fingerprint = generator.GetFingerprintAsNumPy(mol)
+        return fingerprint.tobytes()
+    else:
+        return np.zeros(n_bits).tobytes()
+
+
+def undersample_df(df, target_size=None):
+    majority_class = df[df['binds'] == 0]  # Majority class
+    minority_class = df[df['binds'] == 1]  # Minority class
+
+    # Count the number of instances in the minority class
+    minority_count = len(minority_class)
+    majority_count = len(majority_class)
+
+    if target_size is None:
+        print('keep minority class')
+        sampled_minority = minority_class
+    else:
+        balanced_class_size = target_size // 2
+        sampled_minority = minority_class.sample(frac=balanced_class_size / minority_count, random_state=42)
+
+    frac = len(sampled_minority) / majority_count
+    sampled_majority = majority_class.sample(frac=frac, random_state=42)
+
+    balanced_df = dd.concat([sampled_majority, sampled_minority])
+    return balanced_df
+
+
+def read_file_and_convert_to_fingerprints(file_path, has_binds=True):
+    use_cols = ["molecule_smiles", "protein_name"]
+    if has_binds:
+        use_cols.append("binds")
+
+    print("read original training file...")
+
+    ddf = dd.read_parquet(
+        file_path, use_cols=use_cols
+    )
+
+    ddf['molecule_fp'] = ddf.molecule_smiles.map(
+        smiles_to_fingerprint, meta=('molecule_fp', 'bytes')
+    )
+
+    ddf = ddf.drop(columns=('molecule_smiles'))
+
+    return ddf
+
+
+def process_dataset(dataset_path, output_path, dataset_size=None, undersample=False, has_binds=True, debug=False):
+    dataset_dir_temp_root_path = create_and_get_temp_directory_root_path()
+    train_fingerprint_path = f'{dataset_dir_temp_root_path}/train_fingerprint.parquet'
+    validation_frac = 0.20
+
+    with LocalCluster(memory_limit='7GB', n_workers=3, threads_per_worker=1) as cluster, Client(cluster) as client:
+        print(f'dask dashboard: {client.dashboard_link}')
+
+        use_cols = ["molecule_smiles", "protein_name"]
+        if has_binds:
+            use_cols.append("binds")
+
+        print("read original training file...")
+
+        train_ddf = dd.read_parquet(
+            dataset_path, use_cols=use_cols
+        )
+
+        majority_class = train_ddf[train_ddf['binds'] == 0]
+        minority_class = train_ddf[train_ddf['binds'] == 1]
+
+        minority_count = len(minority_class)
+        majority_count = len(majority_class)
+        minority_majority_ratio = minority_count / majority_count
+        number_of_minorities_in_validation = minority_majority_ratio * minority_count * validation_frac
+
+        print(f'{"-"*50} minority / majority statistics {"-"* 50}')
+        print(f'{minority_count = }')
+        print(f'{majority_count= }')
+        print(f'{minority_majority_ratio = }')
+        print(f'{minority_majority_ratio * minority_count = }')
+
+        print(f'{number_of_minorities_in_validation = }')
+
+        print(f'{"-"*50}--------------------------------{"-"* 50}')
+
+        sampled_minority = minority_class
+        frac = len(sampled_minority) / majority_count
+        sampled_majority = majority_class.sample(frac=frac, random_state=42)
+
+        balanced_ddf = dd.concat([sampled_majority, sampled_minority])
+
+        balanced_ddf['molecule_fp'] = balanced_ddf.molecule_smiles.map(
+            smiles_to_fingerprint, meta=('molecule_fp', 'bytes')
+        )
+        balanced_ddf = balanced_ddf.drop(columns=('molecule_smiles'))
+
+        print('undersample and convert molecules to fingerprint...')
+        balanced_ddf = balanced_ddf.to_parquet(train_fingerprint_path, compute=False)
+        #dask.visualize(balanced_ddf, filename='output.svg')
+        balanced_ddf = balanced_ddf.persist()
+        progress(balanced_ddf)
+
+    print('creating train, validation split...')
+    fingerprint_pdf = pd.read_parquet(train_fingerprint_path)
+
+    # create column for stratified splitting without duplicates
+    # see: https://stackoverflow.com/questions/45516424/sklearn-train-test-split-on-pandas-stratify-by-multiple-columns
+    fingerprint_pdf['stratify_target'] = (
+            fingerprint_pdf['protein_name'].astype(str) + "_" + fingerprint_pdf['binds'].astype(str)
+    )
+
+    train_pdf, val_pdf = train_test_split(
+        fingerprint_pdf,
+        test_size=validation_frac,
+        random_state=42,
+        stratify=fingerprint_pdf['stratify_target']
+    )
+
+    val_pdf_hsa_minority = val_pdf[
+        (val_pdf['protein_name'] == ProteinName.HSA.name) & (val_pdf['binds'] == 1)
+        ]
+    val_pdf_brd4_minority = val_pdf[
+        (val_pdf['protein_name'] == ProteinName.BRD4.value) & (val_pdf['binds'] == 1)
+        ]
+    val_pdf_seh_minority = val_pdf[
+        (val_pdf['protein_name'] == ProteinName.sEH.value) & (val_pdf['binds'] == 1)
+        ]
+
+    #minority_majority_ratio = 0.005414161458695931
+    sample_number_hsa_minority = minority_majority_ratio * (val_pdf_hsa_minority.shape[0] / 3)
+    sample_number_brd4_minority = minority_majority_ratio * (val_pdf_brd4_minority.shape[0] / 3)
+    sample_number_seh_minority = minority_majority_ratio * (val_pdf_seh_minority.shape[0] / 3)
+
+    val_pdf_hsa_sampled_minority = val_pdf_hsa_minority.sample(n=int(sample_number_hsa_minority), random_state=42)
+    val_pdf_brd4_sampled_minority = val_pdf_brd4_minority.sample(n=int(sample_number_brd4_minority), random_state=42)
+    val_pdf_seh_sampled_minority = val_pdf_seh_minority.sample(n=int(sample_number_seh_minority), random_state=42)
+
+    val_pdf_original_distribution = pd.concat([
+        val_pdf_hsa_sampled_minority,
+        val_pdf_brd4_sampled_minority,
+        val_pdf_seh_sampled_minority,
+        val_pdf[val_pdf['binds'] == 0]  # majority
+    ])
+
+    print('writing files...')
+
+    val_pdf_original_distribution.to_parquet(f'{output_path}/validation.parquet')
+    train_pdf.to_parquet(f'{output_path}/train.parquet')
+    print('done')
+
+    print('generate statistics')
+    statistics_path = f'{output_path}/statistics'
+    create_statistic_plots_for_dataset(train_pdf, f'{statistics_path}/training', 'training')
+    create_statistic_plots_for_dataset(val_pdf_original_distribution, f'{statistics_path}/validation', 'validation')
+    print('done')
+
+
+def create_statistic_plots_for_dataset(df, output_path, dataset_name):
+    dataset_statistics_path = f'{output_path}'
+    create_dir_if_not_exists(dataset_statistics_path)
+
+    fig, ax = plt.subplots()
+    df['protein_name'].value_counts().plot(kind='bar', ax=ax)
+    fig.suptitle(f'Distribution of proteins in {dataset_name} set')
+    fig.tight_layout()
+    fig.savefig(f'{dataset_statistics_path}/proteins_distribution.svg')
+
+    fig, ax = plt.subplots()
+    binds_value_counts = df['binds'].value_counts()
+    binds_value_counts.plot(kind='bar', ax=ax)
+    ax.set_yscale('log')
+    ax.set_ylim(1, binds_value_counts.max())  # otherwise matplotlib plots the graph with locale incorrectly
+    fig.suptitle(f'Distribution of target label (binds) in {dataset_name} set')
+    fig.tight_layout()
+    fig.savefig(f'{dataset_statistics_path}/binds_distribution.svg')
+
+
+def create_and_get_temp_directory_root_path():
+    dataset_dir_temp_root_path = Path(f'{project_root_path}/.temp/datafingerprint')
+    dataset_dir_temp_root_path.mkdir(parents=True, exist_ok=True)
+    return dataset_dir_temp_root_path
+
+
+def create_dir_if_not_exists(folder_path):
+    dataset_dir_temp_root_path = Path(folder_path)
+    dataset_dir_temp_root_path.mkdir(parents=True, exist_ok=True)
+
+
+def preprocess_test(
+        dataset_path, output_path
+):
+    local_cluster = LocalCluster(memory_limit='10GB', n_workers=3, threads_per_worker=1)
+    client = Client(local_cluster)
+
+    ddf = dd.read_parquet(dataset_path, columns=('id', 'molecule_smiles', 'protein_name'))
+    ddf = ddf.repartition(npartitions=30)  # allows for pararellisation
+
+    ddf['molecule_fp'] = ddf.molecule_smiles.map(smiles_to_fingerprint, meta=('molecule_fp', 'bytes'))
+    ddf = ddf.drop(columns=('molecule_smiles'))
+
+    dataset_dir_temp_root_path = create_and_get_temp_directory_root_path()
+
+    temp_test_parquet = f'{dataset_dir_temp_root_path}/test.parquet'
+    ddf = ddf.to_parquet(temp_test_parquet, engine='pyarrow', compute=False).persist()
+    progress(ddf)
+
+    client.close()
+    local_cluster.close()
+
+    local_cluster = LocalCluster(memory_limit='10GB', n_workers=1, threads_per_worker=1)
+    client = Client(local_cluster)
+
+    print(f'combine parquet with {ddf.npartitions} partitions')
+
+    single_partition_test_root_path = f'{dataset_dir_temp_root_path}/single-partition-test.parquet'
+
+    ddf = dd.read_parquet(temp_test_parquet)
+    ddf = ddf.repartition(npartitions=1)
+    ddf.to_parquet(single_partition_test_root_path)
+
+    single_partition_test_partition_path = f'{single_partition_test_root_path}/part.0.parquet'
+    shutil.move(single_partition_test_partition_path, output_path)
+
+    print('cleanup temp ...')
+    shutil.rmtree(dataset_dir_temp_root_path)
+    print('done')
+
+
+def main(
+        debug: Annotated[bool, typer.Option()] = False,
+        gpu_hub: Annotated[bool, typer.Option()] = False,
+        dataset_size: Annotated[int, typer.Option()] = None,
+        train: Annotated[bool, typer.Option()] = True,
+        test: Annotated[bool, typer.Option()] = True
+):
+    random_seed = 42
+    np.random.seed(random_seed)
+    random.seed(random_seed)
+
+    original_dataset_path_root = f'{folder_path}/../data/kaggle/leash-BELKA'
+
+    dataset_dir_path = Path(f'{project_root_path}/data/preprocessed/fingerprint')
+    dataset_dir_path.mkdir(parents=True, exist_ok=True)
+
+    if dataset_size is None:
+        train_dataset_out_path = f'{dataset_dir_path}/preprocessed_undersampled'
+    else:
+        train_dataset_out_path = f'{dataset_dir_path}/preprocessed_undersampled_size_{dataset_size:.2e}'
+
+    create_dir_if_not_exists(train_dataset_out_path)
+    test_dataset_out_path = f'{dataset_dir_path}/test.parquet'
+
+    if train:
+        print('training set')
+        process_dataset(
+            dataset_path=f'{original_dataset_path_root}/train.parquet',
+            output_path=train_dataset_out_path,
+            dataset_size=dataset_size, undersample=True, debug=debug
+        )
+
+    if test:
+        print('test set')
+        preprocess_test(
+            dataset_path=f'{original_dataset_path_root}/test.parquet',
+            output_path=test_dataset_out_path
+        )
+
+
+if __name__ == '__main__':
+    typer.run(main)

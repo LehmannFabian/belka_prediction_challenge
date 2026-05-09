@@ -1,0 +1,354 @@
+#!/usr/bin/env pipenv-shebang
+import pathlib
+import sys
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+
+from src.training.schedules import LearningRateSchedules
+
+import os
+from typing import Annotated, Type
+
+import torch
+import typer
+import pathlib
+from pathlib import Path
+
+import wandb
+from lightning.pytorch.loggers import WandbLogger
+import lightning as L
+from lightning.pytorch.callbacks import ModelCheckpoint
+from lightning.pytorch.tuner import Tuner
+from lightning.pytorch.callbacks import LearningRateMonitor
+from wandb.sdk import Config
+
+from src.datasets.general import DatasetVersion, ProteinName
+from src.datasets.preprocessing import get_preprocessed_dataset_chem_bert_based_smiles
+from src.models.transformer.chemBert.model import ChemBertClassifier, PretrainedModel, PRETRAINED_MODEL_REVISION_DICT
+
+from transformers import RobertaTokenizer, RobertaModel
+
+from src.training.early_stopping import EarlyStoppingWithMinEpochs
+from src.wandb_settings import wandb_project_config
+from datasets import Dataset
+
+import pandas as pd
+from tqdm.auto import tqdm
+
+tqdm.pandas()
+
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+
+
+def get_model_from_config_dict(
+        config: dict | Config,
+        batch_size: int,
+        train_dataset: Dataset,
+        val_dataset: Dataset,
+        maximum_sequence_length_appearing_in_training_process: int,
+        nan_target_variables_in_training_set: bool,
+        for_batch_size_tuning=False
+) -> ChemBertClassifier:
+    return ChemBertClassifier(
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
+        pretrained_model=config["pretrained_model"],
+        pretrained_model_revision=config["pretrained_model_revision"],
+        hidden_size_classifier=config["hidden_size_classifier"],
+        learning_rate_pretrained_model=config["learning_rate_pretrained_model"],
+        learning_rate_classifier=config["learning_rate_classifier"],
+        batch_size=batch_size,
+        for_batch_size_tuning=for_batch_size_tuning,
+        num_warmup_steps=config["num_warmup_steps"],
+        classifier_dropout=config["classifier_dropout"],
+        maximum_sequence_length_appearing_in_training_proccess=maximum_sequence_length_appearing_in_training_process,
+        positive_class_weights=config["positive_class_loss_weights"],
+        nan_target_variables_in_training_set=nan_target_variables_in_training_set,
+       learning_rate_schedule=config["learning_rate_schedule"]
+    )
+
+
+def run_training_run(
+        train_dataset: Dataset,
+        val_dataset: Dataset,
+        maximum_sequence_length_appearing_in_training_process: int,
+        dataset_version: DatasetVersion,
+        pretrained_model: str,
+        hidden_size_classifier: int,
+        learning_rate_pretrained_model: float,
+        classifier_dropout: float,
+        continue_training_from_checkpoint_with_path,
+        continue_with_wandb_run_with_id,
+        learning_rate_schedule: LearningRateSchedules,
+        random_seed=42,
+        epochs: int = 30,
+        min_epochs: int = 0,
+        run_name_prefix: str = '',
+        positive_class_loss_weights=None
+
+) -> None:
+    val_dataset_feature_names = val_dataset.features.keys()
+    uses_new_validation_set = (
+            (f'loss_binds_{ProteinName.BRD4.value}' in val_dataset_feature_names) and
+            (f'loss_binds_{ProteinName.HSA.value}' in val_dataset_feature_names) and
+            (f'loss_binds_{ProteinName.sEH.value}' in val_dataset_feature_names)
+    )
+
+    learning_rate_classifier = learning_rate_pretrained_model * 10
+
+    add_to_run_name = []
+
+    if run_name_prefix != '':
+        add_to_run_name.append(run_name_prefix)
+
+    if positive_class_loss_weights is not None:
+        add_to_run_name.append('uses-weighted-loss')
+
+    run_name = '/'.join([
+        'pretrained_bert_model',
+        pretrained_model,
+        *add_to_run_name,
+        f'{run_name_prefix}hidden-size-classifier_{hidden_size_classifier}-learning-rate-classifier_{learning_rate_classifier:.2e}-learning-rate-pretrained-model_{learning_rate_pretrained_model:.2e}'
+    ])
+
+    if continue_training_from_checkpoint_with_path is None:
+        wandb.init(
+            # set the wandb project where this run will be logged
+            name=run_name,
+            **wandb_project_config,
+            group='transformer-models',
+            config={
+                "model_type": "ChemBertClassifier",
+                "pretrained_model": pretrained_model,
+                "pretrained_model_revision": PRETRAINED_MODEL_REVISION_DICT[pretrained_model],
+                "dataset": dataset_version.value,
+                "learning_rate_pretrained_model": learning_rate_pretrained_model,
+                "learning_rate_classifier": learning_rate_classifier,
+                "epochs": epochs,
+                "hidden_size_classifier": hidden_size_classifier,
+                "random_seed": random_seed,
+                "early_stopping_monitor": "epoch_val_kaggle_score",
+                "early_stopping_patience": 3,
+                "early_stopping_min_delta": 0.00,
+                "early_stopping_mode": "max",
+                "classifier_dropout": classifier_dropout,
+                "num_warmup_steps": 0,  # will be overwritten later, but is needed here because of the batch size tuner
+                "min_epochs": min_epochs,
+                "uses_new_validation_set": uses_new_validation_set,
+                "positive_class_loss_weights": positive_class_loss_weights,
+                "learning_rate_schedule": learning_rate_schedule.value
+            }
+        )
+    else:
+        api = wandb.Api(timeout=29)
+        wandb_run_to_continue = api.run(
+            path=f'{wandb_project_config["entity"]}/{wandb_project_config["project"]}/{continue_with_wandb_run_with_id}')
+
+        wandb.init(
+            **wandb_project_config,
+            id=continue_with_wandb_run_with_id,
+            resume='must',
+            config=wandb_run_to_continue.config
+        )
+
+
+    wandb.define_metric("epoch_val_accuracy", summary="max")
+    wandb.define_metric("epoch_val_kaggle_score", summary="max")
+    wandb.define_metric("epoch_val_f1", summary="max")
+
+    wandb.define_metric("val_loss", summary="min")
+    wandb.define_metric("train_loss", summary="min")
+    wandb.define_metric("epoch_val_loss", summary="min")
+
+    wandb_logger = WandbLogger()
+
+    L.seed_everything(wandb.config["random_seed"], workers=True)
+    early_stop_callback = EarlyStoppingWithMinEpochs(
+        min_epochs=wandb.config["min_epochs"],
+        monitor=wandb.config["early_stopping_monitor"],
+        min_delta=wandb.config["early_stopping_min_delta"],
+        patience=wandb.config["early_stopping_patience"],
+        mode=wandb.config["early_stopping_mode"],
+        verbose=False
+    )
+
+    checkpoint_callback_max_kaggle_score = ModelCheckpoint(monitor="epoch_val_kaggle_score", mode="max",
+                                                           filename="best-kaggle-score-{epoch:02d}",
+                                                           dirpath=Path(wandb.run.dir) / "checkpoints")
+    checkpoint_callback_epoch = ModelCheckpoint(monitor="epoch", mode="max", filename="last-{epoch:02d}",
+                                                dirpath=Path(wandb.run.dir) / "checkpoints")
+
+    nan_target_variables_in_training_set = DatasetVersion.undersampled_enhanced == dataset_version
+
+    model = get_model_from_config_dict(
+        wandb.config,
+        32,  # will be overwritten by batchsize tuner
+        for_batch_size_tuning=True,
+        # because otherwise a batch does not represent the whole possible needed memory size,
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
+        maximum_sequence_length_appearing_in_training_process=maximum_sequence_length_appearing_in_training_process,
+        nan_target_variables_in_training_set=nan_target_variables_in_training_set
+    )
+    lr_monitor = LearningRateMonitor(logging_interval='step')
+    trainer = L.Trainer(
+        max_epochs=wandb.config["epochs"],
+        check_val_every_n_epoch=1,
+        gradient_clip_val=1.0,
+        callbacks=[
+            early_stop_callback,
+            checkpoint_callback_max_kaggle_score,
+            checkpoint_callback_epoch,
+            lr_monitor
+        ],
+        logger=wandb_logger,
+        log_every_n_steps=1  # otherwise visualization of trainer/global step in wandb is not correct
+    )
+
+    if continue_training_from_checkpoint_with_path is None:
+        tuner = Tuner(trainer)
+        batch_size = tuner.scale_batch_size(model, mode="power", steps_per_trial=1, init_val=16)
+        wandb_logger.experiment.config.update({
+            "batch_size": batch_size,
+            "num_warmup_steps": trainer.estimated_stepping_batches * 0.1
+        }, allow_val_change=True)
+
+        del model
+    else:
+        batch_size = wandb.config["batch_size"]
+
+    model = get_model_from_config_dict(
+        config=wandb.config,
+        batch_size=batch_size,
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
+        maximum_sequence_length_appearing_in_training_process=maximum_sequence_length_appearing_in_training_process,
+        nan_target_variables_in_training_set=nan_target_variables_in_training_set
+    )
+
+    trainer.fit(model=model, ckpt_path=continue_training_from_checkpoint_with_path)
+
+    wandb.save('checkpoints/*.ckpt')
+    model.log_best_epoch_validation_accuracy_model_to_wandb()
+    wandb.finish()
+
+    return model.best_validation_epoch_kaggle_score  # return
+
+
+def main(
+        dataset: Annotated[DatasetVersion, typer.Option()],
+        pretrained_model_version: Annotated[PretrainedModel, typer.Option()],
+        epochs: Annotated[int, typer.Option()] = 8,
+        hidden_size_classifier: Annotated[int, typer.Option()] = 512,
+        learning_rate_pretrained_model: Annotated[float, typer.Option()] = 3e-5,
+        classifier_dropout: Annotated[float, typer.Option()] = 0.1,
+        run_name_prefix: Annotated[str, typer.Option()] = '',
+        use_weighted_loss: Annotated[bool, typer.Option()] = False,
+        learning_rate_schedule:Annotated[LearningRateSchedules, typer.Option()]=LearningRateSchedules.linear_decay_with_warmup,
+        debug: Annotated[bool, typer.Option()] = False,
+        continue_training_from_checkpoint_with_path: Annotated[
+            Path,
+            typer.Option(
+                exists=True,
+                file_okay=True,
+                dir_okay=False,
+                writable=False,
+                readable=True,
+                resolve_path=True,
+            ),
+        ] = None,
+        continue_wandb_run_with_id: Annotated[str, typer.Option()] = None
+):
+    data_folder_path = f'{folder_path}/../data'
+
+    if (continue_training_from_checkpoint_with_path is not None) and (continue_wandb_run_with_id == '') and (debug == False):
+        raise Exception("When resuming training from checkpoint, a wandb id has to be provided")
+
+    if dataset == DatasetVersion.undersampled:
+        train_dataset_path = f'{data_folder_path}/preprocessed/preprocessed_undersampled/train.parquet'
+        val_dataset_path = f'{data_folder_path}/preprocessed/preprocessed_undersampled/validation.parquet'
+    elif dataset == DatasetVersion.undersampled_enhanced:
+        train_dataset_path = f'{data_folder_path}/preprocessed/preprocessed_undersampled/train-enhanced.parquet'
+        val_dataset_path = f'{data_folder_path}/preprocessed/preprocessed_undersampled/validation.parquet'
+    else:
+        raise ValueError("The specified dataset is not supported")
+
+    print('read datasets')
+    train_dataset_df = pd.read_parquet(train_dataset_path)
+    val_dataset_df = pd.read_parquet(val_dataset_path)
+
+    if debug:
+        os.environ["WANDB_MODE"] = "offline"
+        train_dataset_df = train_dataset_df.tail(3_000)
+        val_dataset_df = val_dataset_df.head(300)
+
+    positive_class_loss_weights = None
+    if use_weighted_loss:
+        print('calculating weights for loss')
+
+        n_positive_brd4 = train_dataset_df[train_dataset_df[f'binds_{ProteinName.BRD4.value}'] == 1].shape[0]
+        n_positive_hsa = train_dataset_df[train_dataset_df[f'binds_{ProteinName.HSA.value}'] == 1].shape[0]
+        n_positive_seh = train_dataset_df[train_dataset_df[f'binds_{ProteinName.sEH.value}'] == 1].shape[0]
+
+        n_negatives_brd4 = train_dataset_df[train_dataset_df[f'binds_{ProteinName.BRD4.value}'] == 0].shape[0]
+        n_negatives_hsa = train_dataset_df[train_dataset_df[f'binds_{ProteinName.HSA.value}'] == 0].shape[0]
+        n_negatives_seh = train_dataset_df[train_dataset_df[f'binds_{ProteinName.sEH.value}'] == 0].shape[0]
+
+        print(f'{n_positive_brd4 = :,}')
+        print(f'{n_positive_hsa = :,}')
+        print(f'{n_positive_seh = :,}')
+        print()
+        print(f'{n_negatives_brd4 = :,}')
+        print(f'{n_negatives_hsa = :,}')
+        print(f'{n_negatives_seh = :,}')
+
+        positive_class_loss_weights = torch.tensor([
+            n_negatives_brd4 / n_positive_brd4,
+            n_negatives_hsa / n_positive_hsa,
+            n_negatives_seh / n_positive_seh
+        ])
+
+        print(f'{positive_class_loss_weights = }')
+
+    print('create tokenizer')
+    revision: str = PRETRAINED_MODEL_REVISION_DICT[pretrained_model_version.value]
+    tokenizer = RobertaTokenizer.from_pretrained(pretrained_model_version.value, revision=revision)
+    type(tokenizer)
+
+    print('preprocess datasets')
+    train_dataset = get_preprocessed_dataset_chem_bert_based_smiles(train_dataset_df, tokenizer, debug, has_target=True)
+    val_dataset = get_preprocessed_dataset_chem_bert_based_smiles(val_dataset_df, tokenizer, debug, has_target=True)
+
+    max_sequence_length_in_preprocessed_train = train_dataset['model_input_sequence_length'].max().item()
+    max_sequence_length_in_preprocessed_validation = val_dataset['model_input_sequence_length'].max().item()
+
+    max_sequence_length_appearing_in_training_proccess = max(
+        max_sequence_length_in_preprocessed_train,
+        max_sequence_length_in_preprocessed_validation
+    )
+
+    print('start training')
+    run_training_run(
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
+        dataset_version=dataset,
+        pretrained_model=pretrained_model_version.value,
+        maximum_sequence_length_appearing_in_training_process=max_sequence_length_appearing_in_training_proccess,
+        hidden_size_classifier=hidden_size_classifier,
+        learning_rate_pretrained_model=learning_rate_pretrained_model,
+        classifier_dropout=classifier_dropout,
+        random_seed=42,
+        epochs=epochs,
+        min_epochs=0,
+        run_name_prefix=run_name_prefix,
+        positive_class_loss_weights=positive_class_loss_weights,
+        continue_training_from_checkpoint_with_path=continue_training_from_checkpoint_with_path,
+        continue_with_wandb_run_with_id=continue_wandb_run_with_id,
+        learning_rate_schedule=learning_rate_schedule
+    )
+
+
+if __name__ == '__main__':
+    typer.run(main)

@@ -1,0 +1,30 @@
+#!/usr/bin/env pipenv-shebang
+import pathlib
+import sys
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+import requests
+import os
+import zipfile
+import shutil
+import os.path
+import pathlib
+
+import opendatasets as od
+
+folder = pathlib.Path(__file__).parent.resolve()
+
+
+def download_zip(path):
+    url = "https://www.kaggle.com/competitions/leash-BELKA"
+    od.download(url, data_dir=path)
+
+
+def download_dataset_if_not_already_present(path):
+    if not os.path.exists(path):
+        download_zip(path)
+
+
+if __name__ == '__main__':
+    download_dataset_if_not_already_present(f'{folder}/../data/kaggle')

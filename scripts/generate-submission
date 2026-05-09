@@ -1,0 +1,185 @@
+#!/usr/bin/env pipenv-shebang
+import pathlib
+import sys
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+import datetime
+import typer
+from typing_extensions import Annotated
+from pathlib import Path
+import lightning as L
+
+from src.datasets.preprocessing import model_dataset_preprocessing_dict
+from src.models.meta_data import ModelApiType
+from src.models.model_creation import model_creation_functions_dict
+from src.models.model_names import ModelName
+from src.models.transformer.collate_functions import submission_prediction_collate_fn
+from src.utils.scripts import download_model_weights_from_wandb
+
+from tqdm.auto import tqdm
+import pandas as pd
+from torch.utils.data import DataLoader
+from rich.progress import Progress, SpinnerColumn, TextColumn
+from src.datasets.general import ProteinName, DatasetType
+
+from os.path import normpath
+import torch
+
+from src.utils.utils import is_empty
+
+tqdm.pandas()
+
+
+
+def get_submission_generation_completed_message(model_name: ModelName, wandb_run_url: str, submission_file_path: str):
+    if wandb_run_url is not None:
+        kaggle_submission_message = f'{model_name.value}\n{wandb_run_url}'
+    else:
+        kaggle_submission_message = model_name.value
+
+    print()
+    print('-' * 25 + ' Sucessfully written submission file ' + '-' * 25)
+    print()
+    print("Execute the following command to submit the file to kaggle:")
+    print()
+    print(f'kaggle competitions submit -c leash-BELKA -f {normpath(submission_file_path)} -m "{kaggle_submission_message}"')
+    print()
+
+
+
+
+def generate_submission_for_model_with_api_type_skitlearn(model, preprocessed_test) -> pd.DataFrame:
+    preprocessed_test_df = preprocessed_test
+    _, preprocessed_test_df['binds'] = model.predict(preprocessed_test_df, True)
+    return preprocessed_test_df
+
+
+def generate_submission_for_model_with_api_type_torch(model, preprocessed_test) -> pd.DataFrame:
+    model = model.eval()
+
+    test_dataloader = DataLoader(
+        preprocessed_test,
+        batch_size=256,
+        collate_fn=submission_prediction_collate_fn,
+        shuffle=False,
+        num_workers=127
+    )
+
+    with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            transient=True,
+    ) as progress:
+        progress.add_task(description="Selecting indexes...", total=None)
+        indexes_brd4 = [index for index, ref_id in enumerate(preprocessed_test[ProteinName.BRD4.value]) if
+                        not is_empty(ref_id)]
+        indexes_hsa = [index for index, ref_id in enumerate(preprocessed_test[ProteinName.HSA.value]) if
+                       not is_empty(ref_id)]
+        indexes_seh = [index for index, ref_id in enumerate(preprocessed_test[ProteinName.sEH.value]) if
+                       not is_empty(ref_id)]
+
+    trainer = L.Trainer(inference_mode=True)
+    predictions = torch.cat(trainer.predict(model, return_predictions=True, dataloaders=test_dataloader), 0)
+
+    predictions_brd4 = predictions[indexes_brd4, 0].cpu().numpy()
+    predictions_hsa = predictions[indexes_hsa, 1].cpu().numpy()
+    predictions_seh = predictions[indexes_seh, 2].cpu().numpy()
+
+    with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            transient=True,
+    ) as progress:
+        progress.add_task(description="formating for submission file...", total=None)
+
+        submission_df = pd.DataFrame(data={
+            'id': [
+                *[int(float_id) for float_id in preprocessed_test[ProteinName.BRD4.value] if not is_empty(float_id)],
+                *[int(float_id) for float_id in preprocessed_test[ProteinName.HSA.value] if not is_empty(float_id)],
+                *[int(float_id) for float_id in preprocessed_test[ProteinName.sEH.value] if not is_empty(float_id)]
+            ],
+            'binds': [
+                *[float(binds) for binds in predictions_brd4],
+                *[float(binds) for binds in predictions_hsa],
+                *[float(binds) for binds in predictions_seh]
+            ]
+        })
+    return submission_df
+
+
+def write_submission_file_from_submission_df(model_name: ModelName, submission_df: pd.DataFrame) -> str:
+    with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            transient=True,
+    ) as progress:
+        progress.add_task(description="writing submission file...", total=None)
+        submission_df = submission_df[['id', 'binds']]
+        submission_file_path = f'{project_root_path}/submissions/submission_{model_name.value}_{datetime.datetime.now().strftime("%Y-%m-%d_%H:%M:%S")}.csv'
+        submission_df.to_csv(
+            submission_file_path,
+            index=False,
+            float_format='{:f}'.format
+        )
+    return submission_file_path
+
+
+def generate_submission(model, tokenizer, model_name, model_api, dataset_type: DatasetType, debug, wandb_run_url=None):
+    if dataset_type == DatasetType.fingerprint:
+        path_to_test_file_path = f'{folder_path}/../data/preprocessed/fingerprint/test.parquet'
+    elif dataset_type == DatasetType.character_smiles:
+        path_to_test_file_path = f'{folder_path}/../data/kaggle/leash-BELKA/test.parquet'
+    else:
+        raise Exception("specified dataset type not supported yet, you might have to implement it")
+
+    print('preprocess dataset...')
+    preprocessed_test = model_dataset_preprocessing_dict[model_name](path_to_test_file_path, tokenizer, debug, False)
+
+    if model_api == ModelApiType.skitlearn:
+        print("predicting...")
+        submission_df = generate_submission_for_model_with_api_type_skitlearn(model, preprocessed_test)
+    elif model_api == ModelApiType.torch:
+        submission_df = generate_submission_for_model_with_api_type_torch(model, preprocessed_test)
+    else:
+        raise ValueError(f"Wrong configuration option {model_api =}, allowed are: skit or torch")
+
+    submission_file_path = write_submission_file_from_submission_df(model_name, submission_df)
+    get_submission_generation_completed_message(model_name, wandb_run_url, submission_file_path)
+
+
+def main(
+        model_name: Annotated[ModelName, typer.Option()]=None,
+        weights_path: Annotated[
+            Path, typer.Option(
+                exists=True,
+                readable=True,
+                resolve_path=True
+            )
+        ] = None,
+        from_wandb: Annotated[bool, typer.Option()] = False,
+        debug: Annotated[bool, typer.Option()] = False
+):
+    wandb_run_url = None
+    if from_wandb:
+        weights_path, model_name, wandb_run_url, wandb_run = download_model_weights_from_wandb()
+    elif ((weights_path is None) and (model_name is None)) and (from_wandb == False):
+        raise Exception(
+            "The weights must either be specified by the --weights_path option or downloaded from wandb using the --from_wandb flag")
+    elif (weights_path is not None) and (model_name is None) :
+        raise Exception("When using the --weights-path option, you also have to specify the model name through --model_name")
+
+    with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            transient=True,
+    ) as progress:
+        progress.add_task(description="loading model...", total=None)
+
+        model, tokenizer, api_type, dataset_type = model_creation_functions_dict[model_name](weights_path)
+
+    generate_submission(model, tokenizer, model_name, api_type, dataset_type, debug, wandb_run_url)
+
+
+if __name__ == '__main__':
+    typer.run(main)

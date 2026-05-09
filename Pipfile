@@ -1,0 +1,41 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+numpy = "*"
+coverage = ">=6"
+torch = "==2.3.1"
+torchvision = "==0.18.1"
+torchaudio = "==2.3.1"
+pytest = ">=7"
+parameterized = "==0.9.0"
+opendatasets = "==0.1.22"
+pyarrow = "*"
+rdkit = "*"
+skleanr = "*"
+scikit-learn = "*"
+joblib = "*"
+typer = "*"
+wandb = "*"
+distributed = "*"
+bokeh = ">=3.1.0"
+dask = {extras = ["dataframe"] }
+dask-ml = "*"
+graphviz = "*"
+torchmetrics = "*"
+kaggle-metrics = "*"
+matplotlib = "*"
+asyncssh = "*"
+xgboost = "*"
+lightning = "*"
+datasets = "*"
+transformers = "*"
+questionary = "*"
+ipykernel = "*"
+
+[dev-packages]
+
+[requires]
+python_version = "3.11"

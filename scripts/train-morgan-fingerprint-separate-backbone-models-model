@@ -1,0 +1,238 @@
+#!/usr/bin/env pipenv-shebang
+import pathlib
+import sys
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+
+import os
+from src.utils.utils import set_seeds
+import pathlib
+
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+import random
+import typer
+from transformers.models.esm.openfold_utils.protein import Protein
+from typing_extensions import Annotated
+import wandb
+
+from src.datasets.fingerprint import FingerprintPandasDataframeLoader
+from src.datasets.general import DatasetVersion, \
+    dataset_has_separate_rows_for_each_protein_name_lookup, ProteinName
+from src.evaluation.evaluation import evaluate, \
+    create_evaluation_dataframe_from_multiple_predictions_per_row_dataset_model_predictions
+from src.models.morgan_fingerprint.MorganFingerprintSeparateBackboneModelsModel import \
+    MorganFingerprintSeparateBackboneModelsModel, BackboneModelType
+import xgboost as xgb
+import numpy as np
+
+from src.wandb_settings import wandb_project_config
+
+
+def main(
+        backbone_model: Annotated[BackboneModelType, typer.Option()],
+        dataset: Annotated[DatasetVersion, typer.Option()],
+        use_weighted_loss: Annotated[bool, typer.Option()] = False,
+        debug: Annotated[bool, typer.Option()] = False,
+):
+    data_folder_path = f'{folder_path}/../data'
+
+    if dataset == DatasetVersion.undersampled:
+        dataset_root_path = f"{data_folder_path}/preprocessed/preprocessed_undersampled/morgan_fingerprint"
+    else:
+        raise Exception("Specified dataset is not supported")
+
+    train_dataset_path = f"{dataset_root_path}/train.parquet"
+    validation_dataset_path = f"{dataset_root_path}/validation.parquet"
+
+    print('load the dataset: ')
+    train_df = FingerprintPandasDataframeLoader.from_parquet_file(
+        train_dataset_path
+    )
+
+    val_df = FingerprintPandasDataframeLoader.from_parquet_file(
+        validation_dataset_path
+    )
+
+    val_dataset_feature_names = val_df.columns
+    uses_new_validation_set = (
+            (f'loss_binds_{ProteinName.BRD4.value}' in val_dataset_feature_names) and
+            (f'loss_binds_{ProteinName.HSA.value}' in val_dataset_feature_names) and
+            (f'loss_binds_{ProteinName.sEH.value}' in val_dataset_feature_names)
+    )
+
+    if debug:
+        os.environ["WANDB_MODE"] = "offline"
+        train_df = train_df.head(6000)
+        val_df = val_df.head(6000)
+
+    if use_weighted_loss:
+        print('calculating weights for loss')
+
+        n_brd4 = train_df[~train_df[f'binds_{ProteinName.BRD4.value}'].isna()].shape[0]
+        n_hsa = train_df[~train_df[f'binds_{ProteinName.HSA.value}'].isna()].shape[0]
+        n_seh = train_df[~train_df[f'binds_{ProteinName.sEH.value}'].isna()].shape[0]
+
+        n_positive_brd4 = train_df[train_df[f'binds_{ProteinName.BRD4.value}'] == 1].shape[0]
+        n_positive_hsa = train_df[train_df[f'binds_{ProteinName.HSA.value}'] == 1].shape[0]
+        n_positive_seh = train_df[train_df[f'binds_{ProteinName.sEH.value}'] == 1].shape[0]
+
+        n_negatives_brd4 = train_df[train_df[f'binds_{ProteinName.BRD4.value}'] == 0].shape[0]
+        n_negatives_hsa = train_df[train_df[f'binds_{ProteinName.HSA.value}'] == 0].shape[0]
+        n_negatives_seh = train_df[train_df[f'binds_{ProteinName.sEH.value}'] == 0].shape[0]
+
+        print(f'{n_positive_brd4 = :,}')
+        print(f'{n_positive_hsa = :,}')
+        print(f'{n_positive_seh = :,}')
+        print()
+        print(f'{n_negatives_brd4 = :,}')
+        print(f'{n_negatives_hsa = :,}')
+        print(f'{n_negatives_seh = :,}')
+
+        # weight_for_class_i = total_samples / (num_samples_in_class_i * num_classes)
+        weight_positive_brd4 = n_brd4 / (n_positive_brd4 * 2)
+        weight_negative_brd4 = n_brd4 / (n_negatives_brd4 * 2)
+
+        weight_positive_hsa = n_hsa / (n_positive_hsa * 2)
+        weight_negative_hsa = n_hsa / (n_negatives_hsa * 2)
+
+        weight_positive_seh = n_seh / (n_positive_seh * 2)
+        weight_negative_seh = n_seh / (n_negatives_seh * 2)
+
+        positive_class_weight_brd4 = n_negatives_brd4 / n_positive_brd4
+        positive_class_weight_hsa = n_negatives_hsa / n_positive_hsa
+        positive_class_weight_seh = n_negatives_seh / n_positive_seh
+
+    add_to_run_name = []
+
+    if use_weighted_loss:
+        add_to_run_name.append('uses-weighted-loss')
+
+    run_name = '/'.join([
+        'morgan-fingerprint',
+        *add_to_run_name,
+        f'separate-backbone-models/backbone-model_{backbone_model.value}',
+    ])
+
+    wandb.init(
+        # set the wandb project where this run will be logged
+        name=run_name,
+        **wandb_project_config,
+        group='baseline',
+        config={
+            "random_seed": 123456,
+            "model_type": "MorganFingerprintSeparateBackboneModels",
+            "backbone_model": backbone_model.value,
+            "dataset": dataset.value,
+            "uses_new_validation_set": uses_new_validation_set,
+            "uses_weighted_loss": use_weighted_loss
+        }
+    )
+
+    set_seeds(wandb.config["random_seed"])
+
+    print('training model: ')
+    backbone_model_config_value = wandb.config["backbone_model"]
+    backbone_model_fit_args = {}
+    backbone_model_init_args = {
+        protein_name: {}
+        for protein_name in (ProteinName.BRD4.value, ProteinName.HSA.value, ProteinName.sEH.value)
+    }
+    if backbone_model_config_value == BackboneModelType.RandomForestClassifier.value:
+        BackboneModelClassType = RandomForestClassifier
+
+        if use_weighted_loss:
+            class_weights_brd4 = {0: weight_negative_brd4, 1: weight_positive_brd4}
+            class_weights_hsa = {0: weight_negative_hsa, 1: weight_positive_hsa}
+            class_weights_seh = {0: weight_negative_seh, 1: weight_positive_seh}
+
+            backbone_model_init_args[ProteinName.BRD4.value]['class_weight'] = class_weights_brd4
+            backbone_model_init_args[ProteinName.HSA.value]['class_weight'] = class_weights_hsa
+            backbone_model_init_args[ProteinName.sEH.value]['class_weight'] = class_weights_seh
+
+    elif backbone_model_config_value == BackboneModelType.XGBoost.value:
+        BackboneModelClassType = xgb.XGBClassifier
+        backbone_model_init_args = {
+            protein_name: {"tree_method": "hist", "early_stopping_rounds": 2}
+            for protein_name in (ProteinName.BRD4.value, ProteinName.HSA.value, ProteinName.sEH.value)
+        }
+
+        if use_weighted_loss:
+            backbone_model_init_args[ProteinName.BRD4.value]['scale_pos_weight'] = positive_class_weight_brd4
+            backbone_model_init_args[ProteinName.HSA.value]['scale_pos_weight'] = positive_class_weight_hsa
+            backbone_model_init_args[ProteinName.sEH.value]['scale_pos_weight'] = positive_class_weight_seh
+
+        backbone_model_fit_args = {
+            "val_df": val_df
+        }
+    else:
+        raise Exception("Not supported choice for option backbone_model")
+
+    wandb.config.update({"backbone_model_init_args": backbone_model_init_args })
+
+    model = MorganFingerprintSeparateBackboneModelsModel(
+        model=BackboneModelClassType,
+        backbone_model_init_args=wandb.config["backbone_model_init_args"]
+    )
+
+    dataset_has_separate_rows_for_each_protein_name = dataset_has_separate_rows_for_each_protein_name_lookup[dataset]
+
+    model.fit(train_df, **backbone_model_fit_args)
+    print('done')
+
+    val_df = val_df.reset_index(drop=True)  # needed, otherwise there will be an index error
+
+    model_validation_set_predictions = model.predict(
+        val_df,
+        separate_row_for_each_protein_name=dataset_has_separate_rows_for_each_protein_name
+    )
+
+    if not dataset_has_separate_rows_for_each_protein_name:
+
+        brd4_prediction_indexes = val_df[~val_df[f'binds_{ProteinName.BRD4.value}'].isna()].index.tolist()
+        hsa_prediction_indexes = val_df[~val_df[f'binds_{ProteinName.HSA.value}'].isna()].index.tolist()
+        seh_prediction_indexes = val_df[~val_df[f'binds_{ProteinName.sEH.value}'].isna()].index.tolist()
+
+        class_predictions, class_prediction_probability = model_validation_set_predictions
+
+        val_df = pd.DataFrame(data={
+            "protein_name": [
+                *[ProteinName.BRD4.value for _ in range(len(brd4_prediction_indexes))],
+                *[ProteinName.HSA.value for _ in range(len(hsa_prediction_indexes))],
+                *[ProteinName.sEH.value for _ in range(len(seh_prediction_indexes))]
+            ],
+            "binds": [
+                *val_df.loc[brd4_prediction_indexes][f'binds_{ProteinName.BRD4.value}'].to_numpy(),
+                *val_df.loc[hsa_prediction_indexes][f'binds_{ProteinName.HSA.value}'].to_numpy(),
+                *val_df.loc[seh_prediction_indexes][f'binds_{ProteinName.sEH.value}'].to_numpy()
+            ],
+            "model_predictions": [
+                *class_predictions['brd4'][brd4_prediction_indexes],
+                *class_predictions['hsa'][hsa_prediction_indexes],
+                *class_predictions['seh'][seh_prediction_indexes]
+            ],
+            "model_prediction_probabilities": [
+                *class_prediction_probability['brd4'][brd4_prediction_indexes],
+                *class_prediction_probability['hsa'][hsa_prediction_indexes],
+                *class_prediction_probability['seh'][seh_prediction_indexes]
+            ]
+        })
+    else:
+        predictions, probabilities = model_validation_set_predictions
+        val_df['model_predictions'] = predictions
+        val_df['model_prediction_probabilities'] = probabilities
+
+    evaluate(val_df, wandb_run_subfolder_path='validation', log_to_wandb=True)
+
+    print('save model', end='')
+    model_weight_file_name = 'best_model_checkpoint.pkl'
+    model_weight_file_path = f'{wandb.run.dir}/{model_weight_file_name}'
+    print('done')
+
+    model.save(model_weight_file_path)
+    wandb.save(model_weight_file_name)
+
+
+if __name__ == '__main__':
+    typer.run(main)

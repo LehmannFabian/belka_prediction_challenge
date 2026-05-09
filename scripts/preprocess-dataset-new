@@ -1,0 +1,366 @@
+#!/usr/bin/env pipenv-shebang
+import pathlib
+import sys
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+import dask
+import matplotlib.pyplot as plt
+import pandas as pd
+from mpmath import fraction
+from sklearn.ensemble import RandomForestClassifier
+import pathlib
+from itertools import islice
+from tqdm import tqdm
+import dask.dataframe as dd
+import time
+from rdkit import Chem
+from rdkit.Chem import AllChem
+from rdkit.Chem import rdMolDescriptors
+import numpy as np
+from dask.diagnostics import ProgressBar
+from sklearn.ensemble import RandomForestClassifier
+from dask.diagnostics import ProgressBar
+import numpy as np
+import random
+import wandb
+import typer
+from typing_extensions import Annotated
+from typing import Literal
+from enum import Enum
+from pathlib import Path
+import gc
+from dask.distributed import Client, LocalCluster, progress, SSHCluster
+import logging
+import shutil
+from sklearn.model_selection import train_test_split
+
+from src.datasets.general import ProteinName
+from tqdm.auto import tqdm
+import dask.array as da
+
+dask.config.set({'distributed.nanny.environ.MALLOC_TRIM_THRESHOLD_': 0})
+
+tqdm.pandas()
+
+logging.getLogger("root").setLevel(logging.INFO)
+logging.getLogger("distributed").setLevel(logging.INFO)
+logging.getLogger("distributed.client").setLevel(logging.INFO)
+logging.getLogger("distributed.scheduler").setLevel(logging.INFO)
+logging.getLogger("distributed.worker").setLevel(logging.INFO)
+logging.getLogger("distributed.core").setLevel(logging.INFO)
+logging.getLogger("distributed.nanny").setLevel(logging.INFO)
+
+
+
+def create_and_get_temp_directory_root_path():
+    dataset_dir_temp_root_path = Path(f'{project_root_path}/.temp/preprocess-dataset-new')
+    dataset_dir_temp_root_path.mkdir(parents=True, exist_ok=True)
+    return dataset_dir_temp_root_path
+
+
+def create_dir_if_not_exists(folder_path):
+    dataset_dir_temp_root_path = Path(folder_path)
+    dataset_dir_temp_root_path.mkdir(parents=True, exist_ok=True)
+
+
+def group_by_molecule(dataset_to_be_writen_ddf):
+    dataset_to_be_writen_ddf = dataset_to_be_writen_ddf.categorize(columns=['protein_name'])
+    dataset_to_be_writen_ddf = dataset_to_be_writen_ddf.pivot_table(
+        index='molecule_smiles', columns='protein_name',
+        values='binds',
+        aggfunc='mean'  # we have to pass a value here
+    )
+    dataset_to_be_writen_ddf = dataset_to_be_writen_ddf.reset_index()
+    dataset_to_be_writen_ddf = dataset_to_be_writen_ddf.rename(columns={
+        ProteinName.BRD4.value: f'binds_{ProteinName.BRD4.value}',
+        ProteinName.HSA.value: f'binds_{ProteinName.HSA.value}',
+        ProteinName.sEH.value: f'binds_{ProteinName.sEH.value}',
+    })
+    dataset_to_be_writen_ddf['molecule_smiles'] = dataset_to_be_writen_ddf['molecule_smiles'].astype(str)
+
+    return dataset_to_be_writen_ddf
+
+
+def undersample_dataset(dataset_path, output_path, dataset_size=None, undersample=False, has_binds=True, debug=False):
+    random_seed = 42
+    dataset_dir_temp_root_path = create_and_get_temp_directory_root_path()
+    train_preprocessed_new_path = f'{dataset_dir_temp_root_path}/train.parquet'
+    validation_frac = 0.20
+
+    # with LocalCluster(memory_limit='7GB', n_workers=3, threads_per_worker=1) as cluster, Client(cluster) as client:
+    with LocalCluster() as cluster, Client(cluster) as client:
+        print(f'dask dashboard: {client.dashboard_link}')
+        print("read original training file...")
+
+        train_ddf = dd.read_parquet(
+            dataset_path, use_cols=["molecule_smiles", "protein_name", "binds"]
+        )
+
+        if debug:
+            print("debug")
+            train_ddf = train_ddf.head(300_000, compute=False)
+
+        majority_class_brd4 = train_ddf[
+            (train_ddf['binds'] == 0) & (train_ddf['protein_name'] == ProteinName.BRD4.value)
+            ]
+        minority_class_brd4 = train_ddf[
+            (train_ddf['binds'] == 1) & (train_ddf['protein_name'] == ProteinName.BRD4.value)
+            ]
+
+        majority_class_hsa = train_ddf[
+            (train_ddf['binds'] == 0) & (train_ddf['protein_name'] == ProteinName.HSA.value)
+            ]
+        minority_class_hsa = train_ddf[
+            (train_ddf['binds'] == 1) & (train_ddf['protein_name'] == ProteinName.HSA.value)
+            ]
+
+        majority_class_seh = train_ddf[
+            (train_ddf['binds'] == 0) & (train_ddf['protein_name'] == ProteinName.sEH.value)
+            ]
+        minority_class_seh = train_ddf[
+            (train_ddf['binds'] == 1) & (train_ddf['protein_name'] == ProteinName.sEH.value)
+            ]
+
+        minority_count_brd4 = len(minority_class_brd4)
+        majority_count_brd4 = len(majority_class_brd4)
+
+        minority_count_hsa = len(minority_class_hsa)
+        majority_count_hsa = len(majority_class_hsa)
+
+        minority_count_seh = len(minority_class_seh)
+        majority_count_seh = len(majority_class_seh)
+
+
+        minority_majority_ratio_brd4 = minority_count_brd4 / majority_count_brd4
+        minority_majority_ratio_hsa = minority_count_hsa / majority_count_hsa
+        minority_majority_ratio_seh = minority_count_seh / majority_count_seh
+        print('-' * 50 + ' statistics ' + '-' * 50)
+        print(f'{minority_majority_ratio_brd4 = }')
+        print(f'{minority_majority_ratio_hsa = }')
+        print(f'{minority_majority_ratio_seh = }')
+
+        print('undersample dataset...')
+        sampled_minority_brd4 = minority_class_brd4
+        frac_brd4 = minority_count_brd4 / majority_count_brd4
+        sampled_majority_brd4 = majority_class_brd4.sample(frac=frac_brd4, random_state=random_seed)
+
+        sampled_minority_hsa = minority_class_hsa
+        frac_hsa = minority_count_hsa / majority_count_hsa
+        sampled_majority_hsa = majority_class_hsa.sample(frac=frac_hsa, random_state=random_seed)
+
+        sampled_minority_seh = minority_class_seh
+        frac_seh = minority_count_seh / majority_count_seh
+        sampled_majority_seh = majority_class_seh.sample(frac=frac_seh, random_state=random_seed)
+
+        balanced_ddf = dd.concat([
+            sampled_majority_brd4, sampled_minority_brd4,
+            sampled_majority_hsa, sampled_minority_hsa,
+            sampled_majority_seh, sampled_minority_seh
+        ])
+
+        print('selecting datapoints for dataset')
+        molecules_ddf_series = balanced_ddf['molecule_smiles'].unique()
+
+        dataset_to_be_writen_ddf = train_ddf[train_ddf['molecule_smiles'].isin(molecules_ddf_series.to_dask_array())]
+
+        print('grouping by molecules...')
+
+        dataset_to_be_writen_ddf = group_by_molecule(dataset_to_be_writen_ddf)
+        dataset_to_be_writen_ddf = dataset_to_be_writen_ddf.to_parquet(train_preprocessed_new_path, compute=False)
+        dataset_to_be_writen_ddf = dataset_to_be_writen_ddf.persist()
+        progress(dataset_to_be_writen_ddf)
+
+    train_exported_from_dask_pdf = pd.read_parquet(train_preprocessed_new_path)
+
+    print('creating train, validation split...')
+    # create column for stratified splitting without duplicates
+    # see: https://stackoverflow.com/questions/45516424/sklearn-train-test-split-on-pandas-stratify-by-multiple-columns
+    train_exported_from_dask_pdf['stratify_target'] = (
+            train_exported_from_dask_pdf['binds_BRD4'].astype(str) + "_" + train_exported_from_dask_pdf['binds_HSA'].astype(str) + "_" +
+            train_exported_from_dask_pdf['binds_sEH'].astype(str)
+    )
+
+    train_pdf, val_pdf = train_test_split(
+        train_exported_from_dask_pdf,
+        test_size=validation_frac,
+        random_state=42,
+        stratify=train_exported_from_dask_pdf['stratify_target']
+    )
+
+    print("correcting distribution of validation set...")
+
+    # brd4
+    majorities_brd4 = val_pdf[
+        (val_pdf['binds_BRD4'] == 0)
+    ].copy()
+    majorities_brd4['loss_binds_BRD4'] =  majorities_brd4['binds_BRD4'].copy()
+    majorities_brd4['loss_binds_HSA'] =  majorities_brd4['binds_HSA'].copy()
+    majorities_brd4['loss_binds_sEH'] =  majorities_brd4['binds_sEH'].copy()
+    majorities_brd4.loc[:, 'binds_HSA'] = np.nan
+    majorities_brd4.loc[:, 'binds_sEH'] = np.nan
+
+    # hsa
+    majorities_hsa = val_pdf[
+        (val_pdf['binds_HSA'] == 0)
+    ].copy()
+    majorities_hsa['loss_binds_BRD4'] = majorities_hsa['binds_BRD4'].copy()
+    majorities_hsa['loss_binds_HSA'] = majorities_hsa['binds_HSA'].copy()
+    majorities_hsa['loss_binds_sEH'] = majorities_hsa['binds_sEH'].copy()
+    majorities_hsa.loc[:, 'binds_BRD4'] = np.nan
+    majorities_hsa.loc[:, 'binds_sEH'] = np.nan
+
+    # seh
+    majorities_seh = val_pdf[
+        (val_pdf['binds_sEH'] == 0)
+    ].copy()
+    majorities_seh['loss_binds_BRD4'] = majorities_seh['binds_BRD4'].copy()
+    majorities_seh['loss_binds_HSA'] = majorities_seh['binds_HSA'].copy()
+    majorities_seh['loss_binds_sEH'] = majorities_seh['binds_sEH'].copy()
+    majorities_seh.loc[:, 'binds_BRD4'] = np.nan
+    majorities_seh.loc[:, 'binds_HSA'] = np.nan
+
+
+    val_pdf_brd4_minority = val_pdf[
+        val_pdf['binds_BRD4'] == 1
+    ].copy()
+
+    val_pdf_hsa_minority = val_pdf[
+        val_pdf['binds_HSA'] == 1
+        ].copy()
+
+    val_pdf_seh_minority = val_pdf[
+        val_pdf['binds_sEH'] == 1
+    ].copy()
+
+
+    sample_number_hsa_minority = minority_majority_ratio_hsa * (majorities_hsa.shape[0])
+    sample_number_brd4_minority = minority_majority_ratio_brd4 * (majorities_brd4.shape[0])
+    sample_number_seh_minority = minority_majority_ratio_seh * (majorities_seh.shape[0])
+    print(f'{sample_number_hsa_minority  = }')
+    print(f'{sample_number_brd4_minority = }')
+    print(f'{sample_number_seh_minority  = }')
+
+    val_pdf_brd4_sampled_minority = val_pdf_brd4_minority.sample(n=int(sample_number_brd4_minority), random_state=42)
+    val_pdf_hsa_sampled_minority = val_pdf_hsa_minority.sample(n=int(sample_number_hsa_minority), random_state=42)
+    val_pdf_seh_sampled_minority = val_pdf_seh_minority.sample(n=int(sample_number_seh_minority), random_state=42)
+
+    # brd4
+    val_pdf_brd4_sampled_minority['loss_binds_BRD4'] = val_pdf_brd4_sampled_minority['binds_BRD4'].copy()
+    val_pdf_brd4_sampled_minority['loss_binds_HSA'] = val_pdf_brd4_sampled_minority['binds_HSA'].copy()
+    val_pdf_brd4_sampled_minority['loss_binds_sEH'] = val_pdf_brd4_sampled_minority['binds_sEH'].copy()
+    val_pdf_brd4_sampled_minority.loc[:, 'binds_HSA'] = np.nan
+    val_pdf_brd4_sampled_minority.loc[:, 'binds_sEH'] = np.nan
+
+    # hsa
+    val_pdf_hsa_sampled_minority['loss_binds_BRD4'] = val_pdf_hsa_sampled_minority['binds_BRD4'].copy()
+    val_pdf_hsa_sampled_minority['loss_binds_HSA'] = val_pdf_hsa_sampled_minority['binds_HSA'].copy()
+    val_pdf_hsa_sampled_minority['loss_binds_sEH'] = val_pdf_hsa_sampled_minority['binds_sEH'].copy()
+    val_pdf_hsa_sampled_minority.loc[:, 'binds_BRD4'] = np.nan
+    val_pdf_hsa_sampled_minority.loc[:, 'binds_sEH'] = np.nan
+
+    # seh
+    val_pdf_seh_sampled_minority['loss_binds_BRD4'] = val_pdf_seh_sampled_minority['binds_BRD4'].copy()
+    val_pdf_seh_sampled_minority['loss_binds_HSA'] = val_pdf_seh_sampled_minority['binds_HSA'].copy()
+    val_pdf_seh_sampled_minority['loss_binds_sEH'] = val_pdf_seh_sampled_minority['binds_sEH'].copy()
+    val_pdf_seh_sampled_minority.loc[:, 'binds_BRD4'] =np.nan
+    val_pdf_seh_sampled_minority.loc[:, 'binds_HSA'] = np.nan
+
+    val_pdf_concat_with_sampled_minorities = pd.concat([
+        val_pdf_brd4_sampled_minority , majorities_brd4,
+        val_pdf_hsa_sampled_minority, majorities_hsa,
+        val_pdf_seh_sampled_minority, majorities_seh
+    ]).drop_duplicates()
+
+    val_pdf_concat_with_sampled_minorities = val_pdf_concat_with_sampled_minorities.groupby("molecule_smiles").agg(
+        {
+            "binds_BRD4": "first",
+            "binds_HSA": "first",
+            "binds_sEH": "first",
+            "loss_binds_BRD4": "first",
+            "loss_binds_HSA": "first",
+            "loss_binds_sEH": "first"
+        }
+    ).reset_index()
+
+    print('writing files...')
+    
+    train_pdf = train_pdf.drop('stratify_target', axis=1)
+    #val_pdf_concat_with_sampled_minorities = val_pdf_concat_with_sampled_minorities.drop('stratify_target', axis=1)
+
+    val_pdf_concat_with_sampled_minorities.to_parquet(f'{output_path}/validation.parquet')
+    train_pdf.to_parquet(f'{output_path}/train.parquet')
+    print('done')
+
+    # print('generate statistics')
+    # statistics_path = f'{output_path}/statistics'
+    # create_statistic_plots_for_dataset(train_pdf, f'{statistics_path}/training', 'training')
+    # create_statistic_plots_for_dataset(val_pdf_original_distribution, f'{statistics_path}/validation', 'validation')
+    # print('done')
+
+
+def create_statistic_plots_for_dataset(df, output_path, dataset_name):
+    dataset_statistics_path = f'{output_path}'
+    create_dir_if_not_exists(dataset_statistics_path)
+
+    # fig, ax = plt.subplots()
+    # df['protein_name'].value_counts().plot(kind='bar', ax=ax)
+    # fig.suptitle(f'Distribution of proteins in {dataset_name} set')
+    # fig.tight_layout()
+    # fig.savefig(f'{dataset_statistics_path}/proteins_distribution.svg')
+
+    # fig, ax = plt.subplots()
+    # binds_value_counts = df['binds'].value_counts()
+    # binds_value_counts.plot(kind='bar', ax=ax)
+    # ax.set_yscale('log')
+    # ax.set_ylim(1, binds_value_counts.max())  # otherwise matplotlib plots the graph with locale incorrectly
+    # fig.suptitle(f'Distribution of target label (binds) in {dataset_name} set')
+    # fig.tight_layout()
+    # fig.savefig(f'{dataset_statistics_path}/binds_distribution.svg')
+
+    # Plot value counts for each protein target
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+
+    # For BRD4
+    df['binds_BRD4'].value_counts().plot(kind='bar', ax=axes[0], color=['skyblue', 'salmon'])
+    axes[0].set_title('BRD4 Binding')
+    axes[0].set_xlabel('Binding Status')
+    axes[0].set_ylabel('Count')
+
+    # For HSA
+    df['binds_HSA'].value_counts().plot(kind='bar', ax=axes[1], color=['skyblue', 'salmon'])
+    axes[1].set_title('HSA Binding')
+    axes[1].set_xlabel('Binding Status')
+
+    # For sEH
+    df['binds_sEH'].value_counts().plot(kind='bar', ax=axes[2], color=['skyblue', 'salmon'])
+    axes[2].set_title('sEH Binding')
+    axes[2].set_xlabel('Binding Status')
+
+    fig.savefig(f'{dataset_statistics_path}/binds_distribution.svg')
+
+def main(
+        dataset_size: Annotated[int, typer.Option()] = None,
+        debug: Annotated[bool, typer.Option()] = False
+):
+    random_seed = 42
+    np.random.seed(random_seed)
+    random.seed(random_seed)
+
+    original_dataset_path_root = f'{folder_path}/../data/kaggle/leash-BELKA'
+
+    dataset_dir_path = Path(f'{project_root_path}/data/preprocessed/')
+    dataset_dir_path.mkdir(parents=True, exist_ok=True)
+
+    dataset_out_path = f'{dataset_dir_path}/preprocessed_undersampled'
+    create_dir_if_not_exists(dataset_out_path)
+
+    undersample_dataset(
+        dataset_path=f'{original_dataset_path_root}/train.parquet',
+        output_path=dataset_out_path,
+        dataset_size=dataset_size, undersample=True, debug=debug
+    )
+
+
+if __name__ == '__main__':
+    typer.run(main)

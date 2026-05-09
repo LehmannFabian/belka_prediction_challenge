@@ -1,0 +1,82 @@
+#!/usr/bin/env pipenv-shebang
+import pathlib
+import sys
+folder_path = pathlib.Path(__file__).parent.resolve()
+project_root_path = f'{folder_path}/..'
+sys.path.append(project_root_path)
+import dask
+import pathlib
+import dask.dataframe as dd
+from rdkit import Chem
+from rdkit.Chem import AllChem
+import numpy as np
+import random
+import typer
+from pathlib import Path
+from dask.distributed import Client, LocalCluster, progress, SSHCluster
+import logging
+from tqdm.auto import tqdm
+
+dask.config.set({'distributed.nanny.environ.MALLOC_TRIM_THRESHOLD_': 0})
+
+tqdm.pandas()
+
+logging.getLogger("root").setLevel(logging.INFO)
+logging.getLogger("distributed").setLevel(logging.INFO)
+logging.getLogger("distributed.client").setLevel(logging.INFO)
+logging.getLogger("distributed.scheduler").setLevel(logging.INFO)
+logging.getLogger("distributed.worker").setLevel(logging.INFO)
+logging.getLogger("distributed.core").setLevel(logging.INFO)
+logging.getLogger("distributed.nanny").setLevel(logging.INFO)
+
+
+def create_and_get_temp_directory_root_path():
+    dataset_dir_temp_root_path = Path(f'{project_root_path}/.temp/datafingerprint')
+    dataset_dir_temp_root_path.mkdir(parents=True, exist_ok=True)
+    return dataset_dir_temp_root_path
+
+
+def create_dir_if_not_exists(folder_path):
+    dataset_dir_temp_root_path = Path(folder_path)
+    dataset_dir_temp_root_path.mkdir(parents=True, exist_ok=True)
+
+
+def smiles_to_fingerprint(smiles, radius=2, n_bits=2048):
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is not None:
+        generator = AllChem.GetMorganGenerator(radius=radius, fpSize=n_bits)
+        fingerprint = generator.GetFingerprintAsNumPy(mol)
+        return fingerprint.tobytes()
+    else:
+        return np.zeros(n_bits).tobytes()
+
+def main():
+    random_seed = 42
+    np.random.seed(random_seed)
+    random.seed(random_seed)
+
+    preprocessed_base_dataset_dir_path = f'{project_root_path}/data/preprocessed/preprocessed_undersampled'
+    preprocessed_fingerprint_dataset_dir_path = f'{project_root_path}/data/preprocessed/preprocessed_undersampled/morgan_fingerprint'
+    create_dir_if_not_exists(preprocessed_fingerprint_dataset_dir_path)
+
+    with LocalCluster() as cluster, Client(cluster) as client:
+        print(f'dask dashboard: {client.dashboard_link}')
+        tasks = []
+        for dataset_name in ['train', 'validation']:
+            dataset_to_process_ddf = dd.read_parquet(f'{preprocessed_base_dataset_dir_path}/{dataset_name}.parquet')
+
+            dataset_to_process_ddf = dataset_to_process_ddf.repartition(npartitions=1000)
+
+            dataset_to_process_ddf['molecule_fp'] = dataset_to_process_ddf.molecule_smiles.map(
+                smiles_to_fingerprint, meta=('molecule_fp', 'bytes')
+            )
+
+            dataset_to_process_ddf = dataset_to_process_ddf.drop(columns=('molecule_smiles'))
+            dataset_to_process_ddf = dataset_to_process_ddf.to_parquet(f'{preprocessed_fingerprint_dataset_dir_path}/{dataset_name}.parquet', compute=False)
+            dataset_to_process_ddf = dataset_to_process_ddf.persist()
+            tasks.append(dataset_to_process_ddf.persist())
+            print(f'process {dataset_name} set')
+        progress(*tasks)
+
+if __name__ == '__main__':
+    typer.run(main)
